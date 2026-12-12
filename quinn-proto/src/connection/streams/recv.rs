@@ -17,30 +17,36 @@ pub(super) struct Recv {
     state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    receive_window: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    pub(super) window_overridden: bool,
     pub(super) autotune: Option<AutoTune>,
 }
 
 impl Recv {
-    pub(super) fn new(initial_max_data: u64) -> Box<Self> {
+    pub(super) fn new(receive_window: u64) -> Box<Self> {
         Box::new(Self {
             state: RecvState::default(),
             assembler: Assembler::new(),
-            sent_max_stream_data: initial_max_data,
+            sent_max_stream_data: receive_window,
+            receive_window,
             end: 0,
             stopped: false,
+            window_overridden: false,
             autotune: None,
         })
     }
 
     /// Reset to the initial state
-    pub(super) fn reinit(&mut self, initial_max_data: u64) {
+    pub(super) fn reinit(&mut self, receive_window: u64) {
         self.state = RecvState::default();
         self.assembler.reinit();
-        self.sent_max_stream_data = initial_max_data;
+        self.sent_max_stream_data = receive_window;
+        self.receive_window = receive_window;
         self.end = 0;
         self.stopped = false;
+        self.window_overridden = false;
         self.autotune = None;
     }
 
@@ -66,6 +72,11 @@ impl Recv {
                 debug!(end, final_offset, "final size error");
                 return Err(TransportError::FINAL_SIZE_ERROR(""));
             }
+        } else if frame.fin && end < self.end {
+            debug!(end, received = self.end, "final size error");
+            return Err(TransportError::FINAL_SIZE_ERROR(
+                "lower than high water mark",
+            ));
         }
 
         let new_bytes = self.credit_consumed_by(end, received, max_data)?;
@@ -116,22 +127,24 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+    pub(super) fn max_stream_data(&mut self) -> (u64, ShouldTransmit) {
         let (stream_receive_window, divisor) = match &self.autotune {
             Some(tune) => (tune.window, 4),
-            None => (stream_receive_window, 8),
+            None => (self.receive_window, 8),
         };
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+        let max_stream_data = (self.assembler.bytes_read() + stream_receive_window)
+            .clamp(self.sent_max_stream_data, VarInt::MAX.into_inner());
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
-        // We use here a fraction of the configured stream receive window to make
+        // We use here a fraction of the stream's receive window to make
         // the decision, and accommodate for streams using bigger windows requiring
         // less updates. A fixed size would also work - but it would need to be
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / divisor);
+        let transmit =
+            self.can_send_flow_control() && diff >= (stream_receive_window / divisor).max(1);
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -144,6 +157,13 @@ impl Recv {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
         }
+    }
+
+    pub(super) fn set_window(&mut self, window: u64) -> ShouldTransmit {
+        self.window_overridden = true;
+        self.autotune = None;
+        self.receive_window = window;
+        self.max_stream_data().1
     }
 
     /// Whether the total amount of data that the peer will send on this stream is unknown
@@ -194,11 +214,11 @@ impl Recv {
                 "lower than high water mark",
             ));
         }
-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
-
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
             return Ok(false);
         }
+        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+
         self.state = RecvState::ResetRecvd {
             size: final_offset.into(),
             error_code,
@@ -372,7 +392,7 @@ impl<'a> Chunks<'a> {
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let (_, max_stream_data) = rs.max_stream_data();
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
@@ -493,7 +513,7 @@ mod tests {
             "full connection flow control credit is issued by stop"
         );
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -518,7 +538,7 @@ mod tests {
         assert_eq!(new_bytes, RECV_WINDOW - (INITIAL_OFFSET + INITIAL_BYTES));
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -545,7 +565,7 @@ mod tests {
         );
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,

@@ -31,7 +31,7 @@ evidence belong in private ops.
 
 ## Upstream maintenance and packet handling
 
-The fork merges upstream `0.11.x` through `a9ae122f`, including the three-phase
+The fork merges upstream `0.11.x` through `71e4f567`, including the three-phase
 `Endpoint::start_accept`/`Accepting::accept`/`Endpoint::finish_accept` path that the
 wrapper uses to run TLS setup outside the endpoint lock; `Accepting` and `Accepted`
 carry the first datagram's UDP framing. UDP envelope metadata crosses quinn-udp, the wrapper and proto;
@@ -44,6 +44,11 @@ PATH_RESPONSE confirms the path. Initial replies retain a separate tentative
 hint. Local socket rebinding clears envelope evidence on current and retained
 paths and queued path responses. Framing is local metadata and does not alter
 QUIC packets.
+
+An explicit `RecvStream::set_window` disables automatic growth for that stream
+until it is recycled. Connection-wide tuning continues. Advertised stream
+credit never decreases and is bounded by the largest QUIC variable integer.
+BBR applies the configured packet cap at startup and on path MTU changes.
 
 DATAGRAM wire size and receive memory have separate limits. A valid-size frame
 that exceeds the receive buffer is dropped; a frame larger than the advertised

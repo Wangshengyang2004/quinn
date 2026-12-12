@@ -476,8 +476,8 @@ impl Connection {
                     / (4 * self.path.rtt.get().as_nanos().max(1))
             }
         };
-        let bytes =
-            u64::try_from(rate.saturating_mul(delay.as_nanos()) / 1_000_000_000).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(rate.saturating_mul(delay.as_nanos()) / 1_000_000_000)
+            .unwrap_or(u64::MAX);
         Some(bytes.max(MIN_UNSENT_STREAM_PACKETS * u64::from(self.path.current_mtu())))
     }
 
@@ -2382,6 +2382,7 @@ impl Connection {
             Some(packet_number),
             packet.into(),
         )?;
+        self.finish_packet(now, remote, Ok(()), false, false);
         if let Some(data) = remaining {
             self.handle_coalesced(now, remote, wire_framing, ecn, data);
         }
@@ -2762,6 +2763,18 @@ impl Connection {
             }
         };
 
+        self.finish_packet(now, remote, result, was_closed, was_drained);
+    }
+
+    /// Apply the state transitions that follow processing a packet
+    fn finish_packet(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        result: Result<(), ConnectionError>,
+        was_closed: bool,
+        was_drained: bool,
+    ) {
         // State transitions for error cases
         if let Err(conn_err) = result {
             self.error = Some(conn_err.clone());
@@ -3198,15 +3211,10 @@ impl Connection {
             }
 
             let _guard = span.as_ref().map(|x| x.enter());
-            if packet.header.is_0rtt() {
-                match frame {
-                    Frame::Crypto(_) | Frame::Close(Close::Application(_)) => {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "illegal frame type in 0-RTT",
-                        ));
-                    }
-                    _ => {}
-                }
+            if packet.header.is_0rtt() && !frame.allow_in_0rtt() {
+                let mut err = TransportError::PROTOCOL_VIOLATION("illegal frame type in 0-RTT");
+                err.frame = Some(frame.ty());
+                return Err(err);
             }
             ack_eliciting |= frame.is_ack_eliciting();
 
@@ -4361,7 +4369,8 @@ impl Connection {
             if prev.remove_in_flight(packet) {
                 // Congestion events go to the current path's controller. Release this packet's
                 // state in the previous one too, which is restored if validation fails.
-                prev.congestion.on_packet_discarded(packet.congestion_sequence);
+                prev.congestion
+                    .on_packet_discarded(packet.congestion_sequence);
             }
         }
     }

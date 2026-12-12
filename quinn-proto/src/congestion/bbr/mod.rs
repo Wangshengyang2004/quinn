@@ -85,9 +85,7 @@ impl Bbr {
 
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
-        let initial_window = config
-            .initial_window_packets
-            .map_or(config.initial_window, |n| n * u64::from(current_mtu));
+        let initial_window = config.initial_window_for_mtu(current_mtu.into());
         let high_gain = config.high_gain;
         let high_cwnd_gain = config.high_cwnd_gain;
         let detect_overshooting = config.detect_overshooting;
@@ -303,7 +301,8 @@ impl Bbr {
                     // ProbeRtt.  The CWND during ProbeRtt is
                     // kMinimumCongestionWindow, but we allow an extra packet since QUIC
                     // checks CWND before sending a packet.
-                    if bytes_in_flight < self.get_probe_rtt_cwnd() + self.current_mtu {
+                    if bytes_in_flight < self.get_probe_rtt_cwnd().saturating_add(self.current_mtu)
+                    {
                         const K_PROBE_RTT_TIME: Duration = Duration::from_millis(200);
                         self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
                         self.probe_rtt_round_passed = false;
@@ -328,7 +327,7 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let bdp = self.min_rtt.as_micros().saturating_mul(u128::from(bw));
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -341,7 +340,9 @@ impl Bbr {
     fn get_probe_rtt_cwnd(&self) -> u64 {
         const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
         if PROBE_RTT_BASED_ON_BDP {
-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
+            return self
+                .get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER)
+                .min(self.max_window());
         }
         self.min_cwnd
     }
@@ -402,32 +403,33 @@ impl Bbr {
         // bandwidth estimate for ACK aggregation. Otherwise one long ACK stall
         // keeps the window that many seconds of data above the BDP while the
         // filter retains it.
-        let max_aggregation = self.max_bandwidth.get_estimate()
-            * K_MAX_ACK_AGGREGATION.as_micros() as u64
-            / 1_000_000;
+        let max_aggregation = (u128::from(self.max_bandwidth.get_estimate())
+            * K_MAX_ACK_AGGREGATION.as_micros()
+            / 1_000_000) as u64;
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
-            target_window += self
-                .ack_aggregation
-                .max_ack_height
-                .get()
-                .min(max_aggregation);
+            target_window = target_window.saturating_add(
+                self.ack_aggregation
+                    .max_ack_height
+                    .get()
+                    .min(max_aggregation),
+            );
         } else if self.config.enable_ack_aggregation_during_startup {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
-            target_window += excess_acked.min(max_aggregation);
+            target_window = target_window.saturating_add(excess_acked.min(max_aggregation));
         }
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
         // time.
         if self.is_at_full_bandwidth {
-            self.cwnd = target_window.min(self.cwnd + bytes_acked);
+            self.cwnd = target_window.min(self.cwnd.saturating_add(bytes_acked));
         } else if (self.cwnd < target_window)
             || (self.max_bandwidth.total_bytes_acked() < self.init_cwnd)
         {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
-            self.cwnd += bytes_acked;
+            self.cwnd = self.cwnd.saturating_add(bytes_acked);
         }
 
         // Enforce the limits on the congestion window.
@@ -435,9 +437,7 @@ impl Bbr {
     }
 
     fn max_window(&self) -> u64 {
-        self.config
-            .max_window_packets
-            .map_or(u64::MAX, |n| n.saturating_mul(self.current_mtu))
+        self.config.max_window_for_mtu(self.current_mtu)
     }
 
     fn calculate_recovery_window(&mut self, bytes_acked: u64, bytes_lost: u64, in_flight: u64) {
@@ -681,8 +681,7 @@ impl Controller for Bbr {
         self.min_cwnd = calculate_min_window(self.current_mtu);
         self.init_cwnd = self
             .config
-            .initial_window_packets
-            .map_or(self.config.initial_window, |n| n * self.current_mtu)
+            .initial_window_for_mtu(self.current_mtu)
             .max(self.min_cwnd);
         if self.config.initial_window_packets.is_some() {
             if self.cwnd == old_min {
@@ -710,7 +709,7 @@ impl Controller for Bbr {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
         }
     }
 
@@ -747,6 +746,17 @@ pub struct BbrConfig {
 }
 
 impl BbrConfig {
+    fn initial_window_for_mtu(&self, mtu: u64) -> u64 {
+        self.initial_window_packets
+            .map_or(self.initial_window, |n| n.saturating_mul(mtu))
+            .min(self.max_window_for_mtu(mtu))
+    }
+
+    fn max_window_for_mtu(&self, mtu: u64) -> u64 {
+        self.max_window_packets
+            .map_or(u64::MAX, |n| n.saturating_mul(mtu))
+    }
+
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
@@ -897,12 +907,14 @@ impl AckAggregationState {
         }
 
         // Compute how many bytes are expected to be delivered, assuming max
-        // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
-            * now
-                .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+        // bandwidth is correct. The epoch stays open while idle, so saturate
+        // if the product exceeds `u64::MAX`.
+        let elapsed =
+            now.saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now));
+        let expected_bytes_acked = u64::try_from(
+            u128::from(max_bandwidth).saturating_mul(elapsed.as_micros()) / 1_000_000,
+        )
+        .unwrap_or(u64::MAX);
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
@@ -1104,6 +1116,12 @@ mod tests {
         bbr.cwnd = bbr.min_cwnd;
         bbr.on_mtu_update(1452);
         assert_eq!(bbr.window(), 4 * 1452);
+        let mut capped = BbrConfig::default();
+        capped.initial_window_packets(32).max_window_packets(8);
+        let mut capped = Bbr::new(Arc::new(capped), 1200);
+        assert_eq!(capped.window(), 8 * 1200);
+        capped.on_mtu_update(1400);
+        assert_eq!(capped.window(), 8 * 1400);
         // The byte-sized API preserves its existing behavior for ordinary Quinn callers.
         let mut ordinary = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         let initial = ordinary.init_cwnd;
@@ -2807,5 +2825,136 @@ mod policed_path_tests {
             );
             assert!(late.delivered as f64 >= min_utilization * 7.0 * WIFI);
         }
+    }
+
+    #[test]
+    fn ack_aggregation_does_not_overflow_after_long_idle_period() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+
+        // Two packets sent together and acknowledged 50ns apart are rated at 24 GB/s.
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0, 0);
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 1, BASE_DATAGRAM_SIZE);
+        let first_ack = start + Duration::from_millis(100);
+        bbr.on_ack(
+            first_ack,
+            start,
+            0,
+            BASE_DATAGRAM_SIZE,
+            BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(first_ack, BASE_DATAGRAM_SIZE, false, Some(0));
+        let second_ack = first_ack + Duration::from_nanos(50);
+        bbr.on_ack(
+            second_ack,
+            start,
+            1,
+            BASE_DATAGRAM_SIZE,
+            2 * BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(second_ack, 0, false, Some(1));
+
+        // An hour at 24 GB/s is more bytes than u64::MAX.
+        let later = second_ack + Duration::from_secs(60 * 60);
+        bbr.on_sent(later, BASE_DATAGRAM_SIZE, 2, 0);
+        let ack_after_idle = later + Duration::from_millis(100);
+        bbr.on_ack(
+            ack_after_idle,
+            later,
+            2,
+            BASE_DATAGRAM_SIZE,
+            BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(ack_after_idle, 0, false, Some(2));
+
+        assert_eq!(
+            bbr.ack_aggregation.aggregation_epoch_start_time,
+            Some(ack_after_idle)
+        );
+    }
+
+    #[test]
+    fn startup_pacing_rate_does_not_overflow_with_large_initial_window() {
+        let pacing_rate = |initial_window| {
+            let start = Instant::now();
+            let rtt = RttEstimator::new(Duration::from_millis(100));
+            let mut config = BbrConfig::default();
+            config.initial_window(initial_window);
+            let mut bbr = Bbr::new(Arc::new(config), BASE_DATAGRAM_SIZE as u16);
+
+            bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0, 0);
+            bbr.on_sent(
+                start + Duration::from_millis(1),
+                BASE_DATAGRAM_SIZE,
+                1,
+                BASE_DATAGRAM_SIZE,
+            );
+            let first_ack = start + Duration::from_millis(100);
+            bbr.on_ack(
+                first_ack,
+                start,
+                0,
+                BASE_DATAGRAM_SIZE,
+                BASE_DATAGRAM_SIZE,
+                false,
+                &rtt,
+            );
+            bbr.on_end_acks(first_ack, BASE_DATAGRAM_SIZE, false, Some(0));
+            let second_ack = first_ack + Duration::from_millis(1);
+            bbr.on_ack(
+                second_ack,
+                start,
+                1,
+                BASE_DATAGRAM_SIZE,
+                2 * BASE_DATAGRAM_SIZE,
+                false,
+                &rtt,
+            );
+            bbr.on_end_acks(second_ack, 0, false, Some(1));
+            bbr.metrics().pacing_rate
+        };
+
+        assert_eq!(pacing_rate(20_000_000_000), Some(200_000_000_000 * 8));
+        assert_eq!(pacing_rate(u64::MAX), Some(u64::MAX));
+    }
+
+    #[test]
+    fn target_cwnd_does_not_overflow_on_high_rtt_burst() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_secs(20));
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0, 0);
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 1, BASE_DATAGRAM_SIZE);
+        let first_ack = start + Duration::from_secs(20);
+        bbr.on_ack(
+            first_ack,
+            start,
+            0,
+            BASE_DATAGRAM_SIZE,
+            BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(first_ack, BASE_DATAGRAM_SIZE, false, Some(0));
+        let second_ack = first_ack + Duration::from_nanos(1);
+        bbr.on_ack(
+            second_ack,
+            start,
+            1,
+            BASE_DATAGRAM_SIZE,
+            2 * BASE_DATAGRAM_SIZE,
+            false,
+            &rtt,
+        );
+        bbr.on_end_acks(second_ack, 0, false, Some(1));
+        bbr.window();
     }
 }

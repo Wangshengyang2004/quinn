@@ -785,6 +785,39 @@ fn client_stateless_reset() {
     );
 }
 
+/// A client that closes before its first transmission sends an Initial packet carrying only
+/// CONNECTION_CLOSE. The server must drain the connection it accepts for that packet on its close
+/// timer, as it does for a close received later.
+#[test]
+fn close_in_first_initial_drains_server_connection() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    // Note: we disable the idle timeout so that only the close timer can drain the connection
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .max_idle_timeout(None);
+    let mut pair = Pair::new(Default::default(), server_config);
+    let client_ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(42), Bytes::new());
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.server.known_connections(),
+        1,
+        "server should have accepted the client's Initial"
+    );
+
+    while pair.server.known_connections() > 0 {
+        pair.time = pair
+            .server
+            .next_wakeup()
+            .expect("server should have its close timer armed");
+        pair.drive_server();
+    }
+}
+
 /// Verify that stateless resets are rate-limited
 #[test]
 fn stateless_reset_limit() {
@@ -3041,6 +3074,189 @@ fn conn_flow_control() {
     );
 }
 
+/// A RESET_STREAM frame that arrives twice is harmless, whatever became of the receive window
+/// in between
+///
+/// The packet with the reset is delayed, the client declares it lost and sends the frame again,
+/// and the delayed packet arrives after all.
+#[test]
+fn repeated_reset_stream_flow_control() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new(TransportConfig {
+                receive_window: 100u32.into(),
+                ..TransportConfig::default()
+            }),
+            ..server_config()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0xAB; 60]), Ok(60));
+    pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
+    pair.drive_client();
+    // The network holds that packet back
+    let delayed = pair.server.inbound.pop_back().unwrap();
+    assert!(pair.server.inbound.is_empty());
+
+    // Later packets get through, until the client declares the first one lost and sends the
+    // reset again. A second stream then uses the flow control credit which the reset returned.
+    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let mut written = 0;
+    for _ in 0..20 {
+        if let Ok(n) = pair
+            .client_send(client_ch, s2)
+            .write(&[0xCD; 80][written..])
+        {
+            written += n;
+        }
+        if written == 80 {
+            break;
+        }
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+    }
+    assert_eq!(written, 80, "the retransmitted reset returned its credit");
+    pair.drive();
+    let resets_received = |pair: &mut Pair| {
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .reset_stream
+    };
+    assert_eq!(resets_received(&mut pair), 1);
+
+    // The delayed packet arrives at last
+    pair.server.inbound.push_back(delayed);
+    pair.drive();
+    assert_eq!(resets_received(&mut pair), 2);
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+#[test]
+fn raised_stream_receive_window() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = connect_with_stream_receive_window(10);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0; 10]).unwrap(), 10);
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+
+    pair.server_recv(server_ch, s)
+        .set_window(100u32.into())
+        .unwrap();
+    pair.drive();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0; 200]).unwrap(), 90);
+    pair.drive();
+    assert_eq!(read_server_stream(&mut pair, server_ch, s), 100);
+    // A legal window plus bytes already read can exceed the QUIC offset range.
+    pair.server_recv(server_ch, s)
+        .set_window(VarInt::MAX)
+        .unwrap();
+    pair.drive();
+    assert_eq!(
+        pair.client_send(client_ch, s).write(&[0; 200]).unwrap(),
+        200
+    );
+}
+
+#[test]
+fn lowered_stream_receive_window() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = connect_with_stream_receive_window(100);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0; 1]).unwrap(), 1);
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+
+    pair.server_recv(server_ch, s)
+        .set_window(0u32.into())
+        .unwrap();
+    pair.drive();
+    assert_eq!(pair.client_send(client_ch, s).write(&[0; 200]).unwrap(), 99);
+    pair.drive();
+    assert_eq!(read_server_stream(&mut pair, server_ch, s), 100);
+    pair.drive();
+    assert_matches!(
+        pair.client_send(client_ch, s).write(&[0; 1]),
+        Err(WriteError::Blocked)
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .max_stream_data,
+        0
+    );
+}
+
+#[test]
+fn reused_stream_starts_at_configured_receive_window() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            max_concurrent_uni_streams: 1u32.into(),
+            stream_receive_window: 10u32.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    let first = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, first).write(&[0; 1]).unwrap();
+    pair.client_send(client_ch, first).finish().unwrap();
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == first);
+    pair.server_recv(server_ch, first)
+        .set_window(0u32.into())
+        .unwrap();
+    assert_eq!(read_server_stream(&mut pair, server_ch, first), 1);
+    pair.drive();
+
+    let second = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(
+        pair.client_send(client_ch, second).write(&[0; 10]).unwrap(),
+        10
+    );
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == second);
+    assert_eq!(read_server_stream(&mut pair, server_ch, second), 10);
+    pair.drive();
+    assert_eq!(
+        pair.client_send(client_ch, second).write(&[0; 20]).unwrap(),
+        10
+    );
+}
+
+fn connect_with_stream_receive_window(window: u32) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            stream_receive_window: window.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    (pair, client_ch, server_ch)
+}
+
+fn read_server_stream(pair: &mut Pair, server_ch: ConnectionHandle, s: StreamId) -> usize {
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut read = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        read += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    read
+}
+
 #[test]
 fn stop_opens_bidi() {
     let _guard = subscribe();
@@ -3159,7 +3375,9 @@ fn zero_length_cid_reconnect_before_drain() {
 
     // Finishing needs the server's ACK to reach the new connection.
     let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s).write(b"after drain").unwrap();
+    pair.client_send(client_ch, s)
+        .write(b"after drain")
+        .unwrap();
     pair.client_send(client_ch, s).finish().unwrap();
     pair.drive();
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);

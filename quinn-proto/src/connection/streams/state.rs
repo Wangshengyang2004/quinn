@@ -342,11 +342,12 @@ impl StreamsState {
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         if let Some(maximum) = self.stream_receive_maximum {
-            let tune = rs
-                .autotune
-                .get_or_insert_with(|| AutoTune::new(self.stream_receive_window, maximum));
             if new_bytes != 0 {
-                tune.start(now);
+                if !rs.window_overridden {
+                    rs.autotune
+                        .get_or_insert_with(|| AutoTune::new(self.stream_receive_window, maximum))
+                        .start(now);
+                }
                 self.receive_autotune.as_mut().unwrap().start(now);
             }
         }
@@ -608,7 +609,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let grew = if rs.max_stream_data(self.stream_receive_window).1.0 {
+            let grew = if rs.max_stream_data().1.0 {
                 let read = rs.assembler.bytes_read();
                 rs.autotune
                     .as_mut()
@@ -617,7 +618,7 @@ impl StreamsState {
                 None
             };
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let (max, _) = rs.max_stream_data();
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -1245,10 +1246,11 @@ mod tests {
 
     #[test]
     fn autotune_credit_updates_follow_read_rate_and_preserve_stream_reuse() {
-        for (elapsed_ms, stream_cap, consumed, expected_stream, expected_connection) in [
-            (100, 800, 450, 800, 1200), // Stream growth raises the connection minimum.
-            (400, 800, 450, 600, 1000), // Slow reader keeps both initial windows.
-            (100, 600, 600, 600, 2000), // Connection growth independently reaches its cap.
+        for (elapsed_ms, stream_cap, consumed, manual, expected_stream, expected_connection) in [
+            (100, 800, 450, Some(900u32), 900, 1000), // Explicit credit survives incoming data.
+            (100, 800, 450, None, 800, 1200), // Stream growth raises the connection minimum.
+            (400, 800, 450, None, 600, 1000), // Slow reader keeps both initial windows.
+            (100, 600, 600, None, 600, 2000), // Connection growth independently reaches its cap.
         ] {
             let now = Instant::now();
             let mut state = StreamsState::new(
@@ -1261,6 +1263,16 @@ mod tests {
             )
             .with_receive_window_autotune(Some((VarInt::from_u32(stream_cap), 2000u32.into())));
             let id = StreamId::new(Side::Client, Dir::Uni, 0);
+            let mut pending = Retransmits::default();
+            if let Some(window) = manual {
+                RecvStream {
+                    id,
+                    state: &mut state,
+                    pending: &mut pending,
+                }
+                .set_window(window.into())
+                .unwrap();
+            }
             let received = state
                 .received(
                     frame::Stream {
@@ -1274,7 +1286,6 @@ mod tests {
                 )
                 .unwrap();
             assert!(!received.should_transmit());
-            let mut pending = Retransmits::default();
             {
                 let mut recv = RecvStream {
                     id,
@@ -1309,10 +1320,9 @@ mod tests {
                 .unwrap()
                 .as_open_recv_mut()
                 .unwrap();
-            assert_eq!(rs.autotune.as_ref().unwrap().window, expected_stream);
-            assert_eq!(rs.max_stream_data(600).0, consumed as u64 + expected_stream);
+            assert_eq!(rs.max_stream_data().0, consumed as u64 + expected_stream);
             assert!(
-                !rs.max_stream_data(600).1.0,
+                !rs.max_stream_data().1.0,
                 "announced credit is not immediately requeued"
             );
             let recv = state.recv.remove(&id).flatten().unwrap();
@@ -1323,7 +1333,7 @@ mod tests {
                 panic!("stream was not recycled")
             };
             assert!(
-                reused.autotune.is_none(),
+                reused.autotune.is_none() && !reused.window_overridden,
                 "a new stream starts at its initial window"
             );
         }
@@ -1690,6 +1700,61 @@ mod tests {
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
+    }
+
+    #[test]
+    fn duplicate_reset_with_used_receive_window() {
+        let mut client = StreamsState::new(
+            Side::Client,
+            128u32.into(),
+            128u32.into(),
+            1024 * 1024,
+            100u32.into(),
+            (1024 * 1024u32).into(),
+        );
+        let reset = |final_offset: u32| frame::ResetStream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            error_code: 0u32.into(),
+            final_offset: final_offset.into(),
+        };
+        // The stream is reset before any of its data arrives. Its final size counts against the
+        // receive window, and is credited back at once, as none of it will be read.
+        let _ = client.received_reset(reset(60), Instant::now()).unwrap();
+        assert_eq!(client.data_recvd, 60);
+        assert_eq!(client.local_max_data, 160);
+
+        // Another stream uses most of the window
+        let _ = client
+            .received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 1),
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 80]),
+                },
+                80,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(client.data_recvd, 140);
+
+        // The same reset again, as loss recovery sends it, consumes nothing: the window doesn't
+        // need room for its final size a second time
+        assert_eq!(
+            client.received_reset(reset(60), Instant::now()).unwrap(),
+            ShouldTransmit(false)
+        );
+        assert_eq!(client.data_recvd, 140);
+        assert_eq!(client.local_max_data, 160);
+
+        // A reset with another final size is still an error
+        assert_eq!(
+            client
+                .received_reset(reset(61), Instant::now())
+                .unwrap_err()
+                .code,
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
     }
 
     #[test]
@@ -2339,6 +2404,50 @@ mod tests {
         .stop(0u32.into())
         .unwrap();
         assert_eq!(client.local_max_data - initial_max, 48);
+    }
+
+    #[test]
+    fn final_size_below_received_data() {
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let stream_frame = |offset, len, fin| frame::Stream {
+            id,
+            offset,
+            fin,
+            data: Bytes::from_static(&[0; 16][..len]),
+        };
+        for stopped in [false, true] {
+            let mut client = make(Side::Client);
+            let _ = client
+                .received(stream_frame(0, 10, false), 10, Instant::now())
+                .unwrap();
+            if stopped {
+                let mut pending = Retransmits::default();
+                RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                }
+                .stop(0u32.into())
+                .unwrap();
+            }
+            // The stream can't end before data that was already received
+            for (offset, len) in [(0, 0), (0, 5), (9, 0)] {
+                assert_eq!(
+                    client
+                        .received(stream_frame(offset, len, true), len, Instant::now())
+                        .unwrap_err()
+                        .code,
+                    TransportErrorCode::FINAL_SIZE_ERROR,
+                    "final size {} with 10 bytes received, stopped: {stopped}",
+                    offset + len as u64
+                );
+            }
+            // It can end where that data ends
+            let _ = client
+                .received(stream_frame(10, 0, true), 0, Instant::now())
+                .unwrap();
+            assert_eq!(client.data_recvd, 10);
+        }
     }
 
     #[test]
