@@ -49,6 +49,9 @@ An explicit `RecvStream::set_window` disables automatic growth for that stream
 until it is recycled. Connection-wide tuning continues. Advertised stream
 credit never decreases and is bounded by the largest QUIC variable integer.
 BBR applies the configured packet cap at startup and on path MTU changes.
+Blocked writers see peer stops even with no available send credit. When low-credit
+updates are enabled, incoming data can trigger a previously batched MAX_DATA.
+Restoring a reduced receive window first offsets outstanding shrink debt.
 
 DATAGRAM wire size and receive memory have separate limits. A valid-size frame
 that exceeds the receive buffer is dropped; a frame larger than the advertised

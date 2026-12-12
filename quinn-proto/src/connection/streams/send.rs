@@ -66,7 +66,7 @@ impl Send {
             return Err(WriteError::Stopped(error_code));
         }
         let budget = self.max_data - self.pending.offset();
-        if budget == 0 {
+        if limit == 0 || budget == 0 {
             return Err(WriteError::Blocked);
         }
         let mut limit = limit.min(budget) as usize;

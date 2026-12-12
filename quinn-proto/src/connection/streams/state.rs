@@ -355,7 +355,10 @@ impl StreamsState {
 
         if !rs.stopped {
             self.on_stream_frame(true, id);
-            return Ok(ShouldTransmit(false));
+            // Incoming data can exhaust credit after the last small read was batched.
+            return Ok(ShouldTransmit(
+                new_bytes != 0 && self.low_credit_update_due(),
+            ));
         }
 
         // Stopped streams become closed instantly on FIN, so check whether we need to clean up
@@ -630,8 +633,7 @@ impl StreamsState {
             if let (Some(window), Some(tune)) = (grew, &mut self.receive_autotune) {
                 if tune.ensure_minimum(window + window / 2, self.data_read, now) {
                     let window = tune.window;
-                    self.set_receive_window(VarInt::try_from(window).unwrap());
-                    pending.max_data = true;
+                    pending.max_data |= self.set_receive_window(VarInt::try_from(window).unwrap());
                 }
             }
         }
@@ -1091,25 +1093,28 @@ impl StreamsState {
             .map_or(0, |stream| stream.pending.unsent())
     }
 
-    /// Set the receive_window and returns whether the receive_window has been
-    /// expanded or shrunk: true if expanded, false if shrunk.
+    /// Set the receive window and report whether the connection can grant more credit.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
         let receive_window = receive_window.into();
         if let Some(tune) = &mut self.receive_autotune {
             tune.set_window(receive_window, self.data_read);
         }
-        let mut expanded = false;
-        if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
+        let previous = mem::replace(&mut self.receive_window, receive_window);
+        if receive_window > previous {
+            self.grant_receive_credit(receive_window - previous)
         } else {
-            let diff = self.receive_window - receive_window;
-            self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
+            self.receive_window_shrink_debt += previous - receive_window;
+            false
         }
-        self.receive_window = receive_window;
-        expanded
+    }
+
+    // Already advertised credit cannot be revoked. Reads and window increases
+    // both repay any outstanding reduction before raising MAX_DATA.
+    fn grant_receive_credit(&mut self, credits: u64) -> bool {
+        let withheld = credits.min(self.receive_window_shrink_debt);
+        self.receive_window_shrink_debt -= withheld;
+        self.local_max_data = self.local_max_data.saturating_add(credits - withheld);
+        credits > withheld
     }
 
     pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
@@ -1125,46 +1130,29 @@ impl StreamsState {
         }
     }
 
-    /// Adds credits to the connection flow control window
-    ///
-    /// Returns whether a `MAX_DATA` frame should be enqueued as soon as possible.
-    /// This will only be the case if the window update would is significant
-    /// enough. As soon as a window update with a `MAX_DATA` frame has been
-    /// queued, the [`Recv::record_sent_max_stream_data`] function should be called to
-    /// suppress sending further updates until the window increases significantly
-    /// again.
+    fn low_credit_update_due(&self) -> bool {
+        let sent = self.sent_max_data.into_inner();
+        self.low_credit_updates
+            && self.local_max_data > sent
+            && sent < VarInt::MAX.into_inner()
+            && sent.saturating_sub(self.data_recvd) <= self.receive_window / 4
+    }
+
+    /// Return read credit and indicate whether to enqueue MAX_DATA now.
     pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
         self.data_read = self.data_read.saturating_add(credits);
-        if credits > self.receive_window_shrink_debt {
-            let net_credits = credits - self.receive_window_shrink_debt;
-            self.local_max_data = self.local_max_data.saturating_add(net_credits);
-            self.receive_window_shrink_debt = 0;
-        } else {
-            self.receive_window_shrink_debt -= credits;
-        }
+        self.grant_receive_credit(credits);
 
-        if self.local_max_data > VarInt::MAX.into_inner() {
-            return ShouldTransmit(false);
-        }
-
-        // Only announce a window update if it's significant enough
-        // to make it worthwhile sending a MAX_DATA frame.
-        // We use a fraction of the configured connection receive window to make
-        // the decision, to accommodate for connection using bigger windows requiring
-        // less updates.
-        let diff = self.local_max_data - self.sent_max_data.into_inner();
+        let diff =
+            self.local_max_data.min(VarInt::MAX.into_inner()) - self.sent_max_data.into_inner();
         let divisor = if self.receive_autotune.is_some() {
             4
         } else {
             8
         };
-        let near_exhaustion = self.low_credit_updates
-            && self
-                .sent_max_data
-                .into_inner()
-                .saturating_sub(self.data_recvd)
-                <= self.receive_window / 4;
-        ShouldTransmit(diff >= (self.receive_window / divisor) || (near_exhaustion && diff > 0))
+        ShouldTransmit(
+            diff >= (self.receive_window / divisor).max(1) || self.low_credit_update_due(),
+        )
     }
 
     /// Update counters for removal of a stream
@@ -1950,10 +1938,18 @@ mod tests {
         );
         stream.state.events.clear();
 
-        assert_eq!(stream.write(&[]), Err(WriteError::Stopped(error_code)));
+        // A writer woken by STOP_SENDING must observe the terminal state
+        // even if it cannot obtain connection credit.
+        for window in [0, 42] {
+            stream.state.set_send_window(window);
+            assert_eq!(stream.write(&[1]), Err(WriteError::Stopped(error_code)));
+        }
 
         stream.reset(0u32.into()).unwrap();
-        assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
+        for window in [0, 42] {
+            stream.state.set_send_window(window);
+            assert_eq!(stream.write(&[1]), Err(WriteError::ClosedStream));
+        }
 
         // A duplicate frame is a no-op
         stream.state.received_stop_sending(id, error_code);
@@ -2680,6 +2676,24 @@ mod tests {
     }
 
     #[test]
+    fn restoring_receive_window_only_grants_consumed_credit() {
+        for read in [0, 20, 90] {
+            let mut state = StreamsState::new(
+                Side::Server,
+                1u32.into(),
+                0u32.into(),
+                10000,
+                100u32.into(),
+                128u32.into(),
+            );
+            assert!(!state.set_receive_window(10u32.into()));
+            assert!(!state.add_read_credits(read).should_transmit());
+            assert_eq!(state.set_receive_window(100u32.into()), read != 0);
+            assert_eq!(state.local_max_data, 100 + read);
+        }
+    }
+
+    #[test]
     fn shrink_receive_window() {
         let mut server = make(Side::Server);
         let new_receive_window = server.receive_window as u32 / 2;
@@ -2879,20 +2893,53 @@ mod tests {
 
     #[test]
     fn credit_reserve_receive_updates_return_tiny_reads_when_near_exhaustion() {
-        let mut state = credit_reserve_state(2048, 2048);
-        state.receive_window = 2048;
-        state.local_max_data = 2048;
-        state.sent_max_data = 2048u32.into();
-        state.data_recvd = 2048 - 193;
-        assert!(!state.add_read_credits(0).should_transmit());
-        assert!(state.add_read_credits(1).should_transmit());
-        // The default batching behavior remains unchanged, including old peers.
-        state.low_credit_updates = false;
-        assert!(!state.add_read_credits(1).should_transmit());
-        state.low_credit_updates = true;
-        state.sent_max_data = 4096u32.into();
-        state.local_max_data = 4096;
-        assert!(!state.add_read_credits(1).should_transmit());
+        for (low_credit_updates, read_first) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut state = StreamsState::new(
+                Side::Server,
+                1u32.into(),
+                0u32.into(),
+                10000,
+                64u32.into(),
+                128u32.into(),
+            )
+            .with_send_credit_reserve(None, low_credit_updates);
+            let id = StreamId::new(Side::Client, Dir::Uni, 0);
+            let receive = |state: &mut StreamsState, offset, len| {
+                state
+                    .received(
+                        frame::Stream {
+                            id,
+                            offset,
+                            fin: false,
+                            data: Bytes::from(vec![1; len]),
+                        },
+                        len,
+                        Instant::now(),
+                    )
+                    .unwrap()
+                    .should_transmit()
+            };
+            assert!(!receive(&mut state, 0, 1));
+            if !read_first {
+                assert!(!receive(&mut state, 1, 47));
+            }
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut state,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(1).unwrap().unwrap().bytes.len(), 1);
+            let _ = chunks.finalize();
+            assert_eq!(pending.max_data, low_credit_updates && !read_first);
+            if read_first {
+                assert!(!receive(&mut state, 1, 46));
+                assert_eq!(receive(&mut state, 47, 1), low_credit_updates);
+            }
+        }
     }
 
     #[test]

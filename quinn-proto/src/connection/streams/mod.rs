@@ -277,28 +277,27 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
-        if limit == 0 {
-            trace!(
-                stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
-                "write blocked by connection-level flow control, send window or unsent backlog"
-            );
-            if !stream.connection_blocked {
-                stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
-            }
-            // Only report blocking on the peer's limit, not on our own send window
-            if self.state.data_sent == self.state.max_data
-                && self.state.data_blocked_limit != Some(self.state.max_data)
-            {
-                self.state.data_blocked_limit = Some(self.state.max_data);
-                self.pending.data_blocked = true;
-            }
-            return Err(WriteError::Blocked);
-        }
-
         let was_pending = stream.is_pending();
         let written = match stream.write(source, limit) {
             Ok(written) => written,
+            Err(WriteError::Blocked) if limit == 0 => {
+                trace!(
+                    stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
+                    "write blocked by connection-level flow control, send window or unsent backlog"
+                );
+                if !stream.connection_blocked {
+                    stream.connection_blocked = true;
+                    self.state.connection_blocked.push(self.id);
+                }
+                // Only report blocking on the peer's limit, not on our own send window
+                if self.state.data_sent == self.state.max_data
+                    && self.state.data_blocked_limit != Some(self.state.max_data)
+                {
+                    self.state.data_blocked_limit = Some(self.state.max_data);
+                    self.pending.data_blocked = true;
+                }
+                return Err(WriteError::Blocked);
+            }
             Err(WriteError::Blocked) => {
                 if stream.data_blocked_limit != Some(stream.max_data) {
                     stream.data_blocked_limit = Some(stream.max_data);
