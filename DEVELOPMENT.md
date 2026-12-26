@@ -232,10 +232,12 @@ fixed; ProbeRTT continues marking its traffic application-limited.
 
 BBR lets STARTUP's excessive-loss criterion override the in-flight BDP heuristic:
 at least eight loss events in a round and lost bytes above 2% of in-flight bytes
-recorded at send. An application-limited round contributes no bandwidth plateau,
-but meeting this criterion exits STARTUP and suppresses the heuristic until a
-later round completes without meeting it. Explicit transmit-exhaustion and
-ProbeRTT marking continue; a marker ends at the first ACK beyond it. This differs
-from Hysteria reference `3b64f669`, which skips loss exit on application-limited
-rounds and always applies the heuristic. Random loss can also meet the criterion;
-a short flight blocked on credit loses heuristic protection while it holds.
+recorded at send. An application-limited round contributes no bandwidth plateau.
+Its loss exit also requires at least the configured initial window in flight at
+send or just before the ACK event. This keeps sparse replies from ending STARTUP before
+the first upload. A credit-blocked sender with demand still qualifies for loss
+exit on a smaller flight. Meeting the criterion exits STARTUP and suppresses the
+heuristic until a later round completes without meeting it. Explicit transmit
+exhaustion and ProbeRTT marking continue, and a marker ends at the first ACK
+beyond it. Hysteria reference `3b64f669` skips loss exit on all application-limited
+rounds and always applies the heuristic. Random loss can also meet the criterion.

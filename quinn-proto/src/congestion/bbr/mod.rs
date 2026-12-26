@@ -474,8 +474,7 @@ impl Bbr {
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, send_state: Option<PacketSendState>) {
-        // An application-limited round cannot show a bandwidth plateau; the
-        // excessive-loss exit applies regardless of supply.
+        // Only loss can end STARTUP in an application-limited round.
         if self.last_sample_is_app_limited {
             if self.should_exit_startup_due_to_loss(send_state) {
                 self.is_at_full_bandwidth = true;
@@ -512,11 +511,16 @@ impl Bbr {
         }
         let Some(PacketSendState {
             bytes_in_flight: in_flight_at_send,
-            ..
+            app_limited,
         }) = send_state
         else {
             return false;
         };
+        // Sparse replies can lose many packets before testing bulk capacity.
+        // A full flight at send or at feedback still warrants a loss exit.
+        if app_limited && in_flight_at_send.max(self.prior_in_flight) < self.init_cwnd {
+            return false;
+        }
         in_flight_at_send > 0
             && self.bytes_lost_in_round > (in_flight_at_send as f64 * STARTUP_LOSS_THRESHOLD) as u64
     }
@@ -2256,6 +2260,35 @@ mod limited_flight_tests {
             bbr.mode = Mode::ProbeRtt;
             bbr.maybe_enter_or_exit_probe_rtt(Instant::now(), false, 12_000, false);
         }));
+    }
+
+    #[test]
+    fn sparse_reverse_traffic_cannot_establish_full_bandwidth_on_loss() {
+        // One direction is receiving bulk data but only sending small replies.
+        // Even nine distinct losses can cost less than one full datagram.
+        let mut config = BbrConfig::default();
+        config.initial_window_packets(32);
+        let mut bbr = Bbr::new(Arc::new(config), 1452);
+        let sent = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(210));
+        bbr.on_app_limited();
+        for pn in 1..=250 {
+            bbr.on_sent(sent, 110, pn, (pn - 1) * 110);
+        }
+
+        let now = sent + Duration::from_millis(210);
+        let mut flight = 250 * 110;
+        for pn in 1..=9 {
+            bbr.on_begin_congestion_event(flight);
+            bbr.on_packet_lost(pn, 110);
+            bbr.on_congestion_event(now, sent, false, 110, 1, Some(pn), Some(pn * 110));
+            flight -= 110;
+            bbr.on_end_acks(now, flight, true, None);
+        }
+        bbr.on_begin_congestion_event(flight);
+        bbr.on_ack(now, sent, 250, 110, 250 * 110, true, &rtt);
+        bbr.on_end_acks(now, flight - 110, true, Some(250));
+        assert!(!bbr.reached_full_bandwidth());
     }
 
     #[test]
