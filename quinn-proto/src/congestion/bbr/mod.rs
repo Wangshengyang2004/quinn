@@ -473,7 +473,11 @@ impl Bbr {
     }
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
-    fn check_if_full_bw_reached(&mut self, send_state: Option<PacketSendState>) {
+    fn check_if_full_bw_reached(
+        &mut self,
+        send_state: Option<PacketSendState>,
+        sample_rtt: Option<Duration>,
+    ) {
         // Only loss can end STARTUP in an application-limited round.
         if self.last_sample_is_app_limited {
             if self.should_exit_startup_due_to_loss(send_state) {
@@ -496,10 +500,32 @@ impl Bbr {
 
         self.round_wo_bw_gain += 1;
         if self.round_wo_bw_gain >= u64::from(self.config.startup_rounds_without_growth)
-            || self.should_exit_startup_due_to_loss(send_state)
+            || (self.should_exit_startup_due_to_loss(send_state)
+                && !self.can_probe_after_loss(sample_rtt))
         {
             self.is_at_full_bandwidth = true;
         }
+    }
+
+    // A loss burst can flatten the first bandwidth samples before the
+    // sender has tested even its initial window. The four-packet minimum
+    // can mask a smaller sample, so require a target above that floor.
+    fn can_probe_after_loss(&self, sample_rtt: Option<Duration>) -> bool {
+        if !self.config.allow_startup_loss_probe || self.round_wo_bw_gain != 1 {
+            return false;
+        }
+        let bdp = self.get_target_cwnd(1.0);
+        self.min_cwnd < bdp
+            && bdp < self.init_cwnd
+            && self.bytes_lost_in_round < bdp
+            && sample_rtt.is_some_and(|sample| !self.queue_on_ack(sample))
+    }
+
+    fn queue_on_ack(&self, sample: Duration) -> bool {
+        // More than one datagram of extra delay at the measured rate.
+        let extra = sample.saturating_sub(self.min_rtt);
+        BandwidthEstimation::bw_from_delta(self.current_mtu, extra)
+            .is_some_and(|rate| rate < self.max_bandwidth.get_estimate())
     }
 
     fn should_exit_startup_due_to_loss(&self, send_state: Option<PacketSendState>) -> bool {
@@ -591,10 +617,8 @@ impl Controller for Bbr {
         largest_packet_num_acked: Option<u64>,
     ) {
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
-        let min_rtt_expired = self
-            .event_min_rtt
-            .take()
-            .is_some_and(|sample| self.update_min_rtt(now, sample));
+        let sample_rtt = self.event_min_rtt.take();
+        let min_rtt_expired = sample_rtt.is_some_and(|sample| self.update_min_rtt(now, sample));
         let send_state = self.max_bandwidth.last_event_packet_send_state();
         if let Some(state) = send_state {
             self.last_sample_is_app_limited = state.app_limited;
@@ -640,8 +664,19 @@ impl Controller for Bbr {
             self.update_gain_cycle_phase(now, in_flight);
         }
 
+        // Only a deferred loss exit can leave STARTUP on the first
+        // plateau with excessive loss. Stop as soon as ACKs show a queue,
+        // even before the next round boundary.
+        if !self.is_at_full_bandwidth
+            && self.excessive_loss_in_last_round
+            && self.round_wo_bw_gain == 1
+            && sample_rtt.is_some_and(|sample| self.queue_on_ack(sample))
+        {
+            self.is_at_full_bandwidth = true;
+        }
+
         if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(send_state);
+            self.check_if_full_bw_reached(send_state, sample_rtt);
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
@@ -740,6 +775,7 @@ pub struct BbrConfig {
     high_cwnd_gain: f32,
     congestion_window_gain: f32,
     startup_rounds_without_growth: u8,
+    allow_startup_loss_probe: bool,
     drain_to_target: bool,
     enable_ack_aggregation_during_startup: bool,
     expire_ack_aggregation_in_startup: bool,
@@ -808,6 +844,14 @@ impl BbrConfig {
         self
     }
 
+    /// Allow one more STARTUP round after loss on the first bandwidth
+    /// plateau when the measured flight is small and no queue is visible.
+    /// Disabled by default. The configured round limit still applies.
+    pub fn allow_startup_loss_probe(&mut self, value: bool) -> &mut Self {
+        self.allow_startup_loss_probe = value;
+        self
+    }
+
     /// Keep the low-gain PROBE_BW phase active until the queue drains to its target.
     pub fn drain_to_target(&mut self, value: bool) -> &mut Self {
         self.drain_to_target = value;
@@ -861,6 +905,7 @@ impl Default for BbrConfig {
             high_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
             congestion_window_gain: K_DERIVED_HIGH_CWNDGAIN,
             startup_rounds_without_growth: K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP,
+            allow_startup_loss_probe: false,
             drain_to_target: DRAIN_TO_TARGET,
             enable_ack_aggregation_during_startup: true,
             expire_ack_aggregation_in_startup: true,
@@ -1902,7 +1947,9 @@ mod profile_tests {
     // instance (e.g. a packet sent before authentication selected this controller).
     // Its transport metadata must not replace a sampled packet's send state.
     fn startup_loss_state_fixture() -> (Bbr, Instant) {
-        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut config = BbrConfig::default();
+        config.allow_startup_loss_probe(true);
+        let mut bbr = Bbr::new(Arc::new(config), 1200);
         bbr.loss_events_in_round = 8;
         bbr.bytes_lost_in_round = 1000;
         (bbr, Instant::now())
@@ -2455,6 +2502,7 @@ mod policed_path_tests {
                 .high_cwnd_gain(2.0)
                 .congestion_window_gain(2.0)
                 .startup_rounds_without_growth(3)
+                .allow_startup_loss_probe(true)
                 .drain_to_target(false)
                 .enable_ack_aggregation_during_startup(false)
                 .expire_ack_aggregation_in_startup(false);
@@ -2711,6 +2759,33 @@ mod policed_path_tests {
         );
         let late = sim.run_until(Duration::from_secs(40));
         assert!(late.loss() <= 0.5, "late loss {:.1}%", 100.0 * late.loss());
+    }
+
+    #[test]
+    fn startup_burst_does_not_pin_a_fast_path_to_its_first_flight() {
+        // Send at 45 Mbit/s on a 212 ms path. Losing every fourth packet in
+        // the first second can flatten the first two bandwidth samples even
+        // on an empty link. A real 2 Mbit/s bottleneck must still exit early.
+        let offered = 5_625_000.0;
+        for capacity in [250_000.0, 25_000_000.0] {
+            let mut sim = Sim::new(212, capacity, Source::Rate(offered));
+            sim.bbr.random_number_generator = Pcg32::seed_from_u64(0);
+            sim.drop_every = Some(4);
+            sim.run_until(Duration::from_secs(1));
+            if capacity < offered {
+                assert!(
+                    sim.startup_exit.is_some(),
+                    "queued sender stayed in STARTUP"
+                );
+            }
+
+            sim.drop_every = None;
+            let later = sim.run_until(Duration::from_secs(5));
+            assert!(
+                later.delivered as f64 >= 3.0 * capacity.min(offered),
+                "delivered under 75% of available rate after startup loss: {later:?}"
+            );
+        }
     }
 
     #[test]

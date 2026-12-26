@@ -230,14 +230,24 @@ reset, stopped or recredited streams release that blocker. ACK-time hints remain
 unchanged for Reno/Cubic and do not renew BBR's marker. Recorded send states stay
 fixed; ProbeRTT continues marking its traffic application-limited.
 
-BBR lets STARTUP's excessive-loss criterion override the in-flight BDP heuristic:
-at least eight loss events in a round and lost bytes above 2% of in-flight bytes
-recorded at send. An application-limited round contributes no bandwidth plateau.
-Its loss exit also requires at least the configured initial window in flight at
-send or just before the ACK event. This keeps sparse replies from ending STARTUP before
-the first upload. A credit-blocked sender with demand still qualifies for loss
-exit on a smaller flight. Meeting the criterion exits STARTUP and suppresses the
-heuristic until a later round completes without meeting it. Explicit transmit
-exhaustion and ProbeRTT marking continue, and a marker ends at the first ACK
-beyond it. Hysteria reference `3b64f669` skips loss exit on all application-limited
-rounds and always applies the heuristic. Random loss can also meet the criterion.
+BBR classifies loss as excessive after at least eight loss events in a round
+when lost bytes exceed 2% of the in-flight bytes recorded at send. An
+application-limited round contributes no bandwidth plateau. Its loss exit also
+requires at least the initial window in flight at send or just before feedback.
+This keeps sparse replies from ending STARTUP before the first upload.
+A credit-blocked sender with demand can still exit on a smaller flight.
+Excessive loss suppresses the in-flight BDP heuristic until a later round
+clears the condition. Explicit transmit exhaustion and ProbeRTT marking
+continue. Hysteria reference `3b64f669` skips loss exit on all application-limited
+rounds and always applies the heuristic.
+
+Random loss can flatten early delivery samples on a path with spare capacity.
+`BbrConfig::allow_startup_loss_probe(true)` lets the sender defer a loss exit
+on the first round of insufficient growth. The option defaults to off. It
+only applies to a non-application-limited sample when the measured BDP lies
+strictly between the four-packet floor and the initial window, and the round
+lost fewer bytes than that BDP. A valid ACK batch must also show no more
+than one datagram of extra delay at the estimated rate. During the next
+round the first ACK batch above that threshold ends STARTUP immediately.
+The normal plateau limit still applies. Probing can increase peak queueing
+and wasted transmissions on constrained paths.
